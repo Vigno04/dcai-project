@@ -1,0 +1,190 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Algorithm-First Study of Data Augmentation Under Class Imbalance}
+
+\author{
+\IEEEauthorblockN{Davide Vignali}
+\IEEEauthorblockA{Department of Computer Science and Engineering (DISI)\\
+University of Bologna, Cesena, Italy\\
+davide.vignali4@studio.unibo.it}
+}
+
+\maketitle
+
+\begin{abstract}
+Standard classifiers trained on imbalanced tabular data tend to favor the majority class, so the default $t=0.50$ threshold often misses rare positives. Resampling is commonly used to fix this, but no single method works across all data distributions and models. In this paper, we study 12 imbalance-handling methods (plus partial-ratio variants and \texttt{SMOTENC}) covering class weighting, random sampling, uniform interpolation (\texttt{SMOTE}, \texttt{SMOTENC}), adaptive oversampling (\texttt{Borderline-SMOTE}, \texttt{ADASYN}), neighborhood cleaning (\texttt{TomekLinks}, \texttt{ENN}), and hybrids (\texttt{SMOTEENN}, \texttt{SMOTETomek}). We first test their behavior on controlled 2D datasets, then run leakage-free \texttt{ImbPipeline} cross-validation on four real datasets (\texttt{PC4\_Defects}, \texttt{Credit\_Default}, \texttt{Churn\_Mixed}, \texttt{Mammography}) with three classifiers (\texttt{LogisticRegression}, \texttt{KNeighborsClassifier}, \texttt{DecisionTreeClassifier}). By auditing synthetic points (1-NN majority leakage and Kolmogorov--Smirnov drift) and tuning thresholds out-of-fold, we find that mild oversampling and neighborhood cleaning consistently beat naive 1:1 oversampling when classes overlap or imbalance is severe.
+\end{abstract}
+
+\begin{IEEEkeywords}
+data-centric AI, class imbalance, SMOTE, data augmentation, neighborhood cleaning, inductive bias
+\end{IEEEkeywords}
+
+\section{Introduction}
+In binary classification with skewed class counts ($N_- \gg N_+$), standard training favors the majority class because overall accuracy is dominated by negative examples. With the default $t=0.50$ cutoff, a model can look accurate while missing almost all minority cases. Data-centric approaches address this by modifying the training set through oversampling, undersampling, or neighborhood cleaning.
+
+However, applying \texttt{SMOTE} at a default $1:1$ ratio often hurts precision, amplifies label noise, or shifts predicted probabilities without improving ranking. Whether a method helps or fails depends on both how the minority class is distributed in feature space and how the classifier builds its decision boundary.
+
+In this work we analyze how the main imbalance-handling families behave and where they fail, under which dataset conditions (clean scarce clusters, high overlap, mixed categorical and continuous features, severe imbalance) each method works best, and how linear (\texttt{LogReg}), distance-based (\texttt{k-NN}), and tree (\texttt{DecisionTree}) classifiers react differently to the same resampled training set.
+
+\section{Data Augmentation and Imbalance-Handling Algorithms}
+
+\subsection{Taxonomy and Problem Formulation}
+Consider a binary dataset $\mathcal{D} = \{(\mathbf{x}_i, y_i)\}_{i=1}^N$ with $y_i \in \{0, 1\}$, $N_-$ majority samples, $N_+$ minority samples, and imbalance ratio $\text{IR} = N_- / N_+ \gg 1$. When evaluating imbalanced classifiers, it helps to separate two things: ranking quality, measured by Precision-Recall Area Under the Curve (\texttt{PR-AUC}), which checks whether positive examples get higher scores than negatives across all cutoffs, and the operating point $t \in (0,1)$, which determines \texttt{F1}, Balanced Accuracy, and asymmetric error cost (here $\text{Cost} = \text{FP} + 5\cdot\text{FN}$).
+
+Resampling the training set to $1:1$ pushes the empirical positive prior $\hat{\pi}_+$ to $0.5$, which shifts predicted probabilities upward without necessarily improving ranking. To avoid data leakage, all preprocessing (imputation, scaling, one-hot encoding) and resampling are run inside each cross-validation fold using \texttt{imbalanced-learn} pipelines~\cite{lemaitre2017imblearn,pedregosa2011scikit}, so synthetic points never appear in validation folds.
+
+\subsection{Non-Generative Baselines: Cost Weighting and Random Sampling}
+A simple way to handle imbalance without creating synthetic rows is cost weighting (\texttt{ClassWeight}), which scales the minority loss by $N_- / N_+$. It keeps the original feature distribution intact, though it cannot be used directly with standard \texttt{k-NN} and may still struggle if minority points are very sparse.
+
+Random Under-Sampling (\texttt{RUS}) instead drops majority points until the desired ratio is reached. It is fast and can reduce majority dominance in overlapping areas, but throwing away majority data increases variance and often hurts \texttt{DecisionTree} (\texttt{DT}) splits and linear boundaries when imbalance is severe.
+
+Random Over-Sampling (\texttt{ROS}) goes in the opposite direction by duplicating existing minority rows. Because it does not invent new feature combinations, it causes no distribution drift and is generally safe for linear models, but repeating the exact same points makes \texttt{DT} and \texttt{k-NN} overfit isolated minority samples.
+
+\subsection{Uniform Feature-Space Interpolation: SMOTE and SMOTENC}
+\texttt{SMOTE}~\cite{chawla2002smote} creates new minority points along the line segment between each minority sample $\mathbf{x}_i$ and one of its $k$ minority nearest neighbors $\mathbf{x}_{z_i}$:
+\begin{equation}
+    \mathbf{x}_{\text{new}} = \mathbf{x}_i + \lambda (\mathbf{x}_{z_i} - \mathbf{x}_i), \quad \lambda \sim \mathcal{U}(0, 1).
+\end{equation}
+This assumes that the space between minority neighbors belongs to the minority class and that Euclidean distances are meaningful, which is why feature scaling is needed before applying it. If minority clusters are separated or mixed with majority samples, linear interpolation can place synthetic points inside majority areas.
+
+When datasets contain both continuous and categorical columns, running \texttt{SMOTE} after one-hot encoding can produce fractional indicator values. \texttt{SMOTENC} avoids this by interpolating continuous features while picking categorical values via majority vote over the $k$ neighbors.
+
+\subsection{Boundary- and Difficulty-Adaptive Oversampling}
+Instead of generating points everywhere in the minority class, adaptive methods focus on harder regions near the boundary. \texttt{Borderline-SMOTE1/2}~\cite{han2005borderline} looks at the $m$ nearest neighbors of each minority point in the full dataset and labels it \emph{Safe} (mostly minority), \emph{Danger} (mixed, at least $m/2$ majority), or \emph{Noise} (all majority). Only \emph{Danger} points are oversampled, so isolated outliers are ignored. \texttt{BSMOTE-2} also interpolates toward majority neighbors with $\lambda \in (0, 0.5)$ to tighten the boundary.
+
+\texttt{ADASYN}~\cite{he2008adasyn} generates more synthetic points around minority samples that have a higher fraction $\Gamma_i$ of majority neighbors in their $k$-NN neighborhood. This adapts well to uneven density, but \texttt{ADASYN} does not filter out \emph{Noise} points: isolated minority outliers ($\Gamma_i \approx 1$) end up getting the largest number of synthetic points, which hurts \texttt{k-NN} and \texttt{LogReg} when labels are noisy.
+
+\subsection{Neighborhood Cleaning and Hybrid Pipelines}
+When classes heavily overlap, removing ambiguous samples can work better than adding synthetic ones. \texttt{TomekLinks}~\cite{tomek1976links} removes majority (or both) points from pairs of mutually nearest opposite-class neighbors to slightly widen the margin. \texttt{ENN} (Edited Nearest Neighbours)~\cite{wilson1972enn} removes points whose label disagrees with the majority of their $k=3$ nearest neighbors, cleaning overlapping areas more aggressively. Hybrid methods like \texttt{SMOTEENN} and \texttt{SMOTETomek}~\cite{batista2004study} run \texttt{SMOTE} first and then apply cleaning to remove synthetic points that landed in majority regions.
+
+\subsection{Expected Interactions Across Model Inductive Biases}
+Table~\ref{tab:hypotheses} summarizes what we expect across the three model families: \texttt{LogReg} (linear hyperplane), \texttt{k-NN} (local Euclidean neighborhood), and \texttt{DT} (axis-aligned splits, limited to depth 6 to reduce overfitting).
+
+\begin{table}[t]
+\centering
+\caption{Expected Technique $\times$ Regime $\times$ Model Inductive Bias}
+\label{tab:hypotheses}
+\scriptsize
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Regime} & \textbf{Expected Winner} & \textbf{Failure Mode} & \textbf{Most Sensitive} \\
+\midrule
+Clean / Scarce & \texttt{SMOTE}, \texttt{BSMOTE} & \texttt{RUS} (info loss) & \texttt{DT}, \texttt{k-NN} \\
+High Overlap & \texttt{ENN}, \texttt{ClassWeight} & \texttt{ADASYN} (noise) & \texttt{k-NN}, \texttt{LogReg} \\
+Density + Outliers & \texttt{BSMOTE}, \texttt{Tomek} & \texttt{ADASYN} (outliers) & \texttt{k-NN} \\
+Mixed Cat+Num & \texttt{SMOTENC}, \texttt{BSMOTE} & \texttt{RUS} & \texttt{LogReg}, \texttt{DT} \\
+Severe Imbalance & Partial \texttt{SMOTE} ($0.1$) & $1:1$ oversampling & \texttt{LogReg}, \texttt{DT} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental Validation and Insights}
+
+\subsection{Controlled Synthetic Regimes and Leakage-Free Protocol}
+We first construct three 2D synthetic regimes to isolate geometric effects before touching real data: (1) \emph{Scarce \& Clean} (85\% Safe, 5\% Outlier), (2) \emph{High Overlap} (53\% Safe, 24\% Outlier), and (3) \emph{Density + Outliers} (77\% Safe, 15\% Outlier). Fig.~\ref{fig:toy} visualizes how \texttt{SMOTE} bridges clusters cleanly in Regime~1, whereas \texttt{ADASYN} floods outlier regions in Regimes~2 and~3. In 5-fold CV, \texttt{SMOTE} improves \texttt{DT} (\texttt{PR-AUC} $0.793 \to 0.840$) and \texttt{k-NN} ($0.953 \to 0.960$) in Regime~1, while in Regime~2 \texttt{ADASYN} collapses \texttt{k-NN} ($0.686 \to 0.460$) and \texttt{LogReg} ($0.518 \to 0.350$) as \texttt{ENN} raises \texttt{LogReg} to $0.554$. In Regime~3, \texttt{ADASYN} again drops \texttt{k-NN} ($0.805 \to 0.615$), while \texttt{BSMOTE-1/2} preserve $0.805$.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig1_toy_regimes}
+    \caption{2D synthetic regimes illustrating \texttt{SMOTE}, \texttt{BSMOTE-1}, \texttt{ADASYN}, and \texttt{ENN} behavior across clean, overlapping, and outlier-prone geometries.}
+    \label{fig:toy}
+\end{figure}
+
+For real data, we remove exact duplicates before splitting (important on \texttt{Mammography}, which has 3,334 exact duplicates), keep conflicting feature rows to preserve natural overlap, and reserve an untouched 80/20 stratified holdout test set for final threshold evaluation. Scaling, one-hot encoding, and resampling are all executed inside 5-fold stratified cross-validation pipelines.
+
+\subsection{Regime-Driven Real Dataset Selection}
+To test every branch of the taxonomy on natural imbalance, we select four real datasets profiled via 5-NN minority neighborhoods on the training set (Table~\ref{tab:datasets}):
+\begin{itemize}
+    \item \textbf{Regime A (\texttt{PC4\_Defects}, OpenML 1049):} 37 continuous software metrics; 61.3\% Safe+Borderline and 14.1\% Outliers, suited for testing continuous boundary expansion.
+    \item \textbf{Regime B (\texttt{Credit\_Default}, UCI 350):} 20 continuous + 3 categorical features; 81.2\% non-safe minority (21.2\% Outliers, 42 conflicting rows), suited for testing overlap cleaning.
+    \item \textbf{Regime C (\texttt{Churn\_Mixed}, OpenML 40701):} 16 continuous + 4 categorical features, enabling a direct comparison of \texttt{SMOTENC+OHE} vs.\ \texttt{OHE+SMOTE}.
+    \item \textbf{Regime D (\texttt{Mammography}, \texttt{imblearn}):} Severe natural imbalance (3.23\% positives after deduplication) with 45.3\% Safe points, testing $1:1$ precision collapse vs.\ partial ratios ($0.1, 0.25, 0.5$).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Selected Real Datasets and 5-NN Minority Profile (\texttt{X\_train})}
+\label{tab:datasets}
+\scriptsize
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Dataset (Regime)} & \textbf{Train Shape} & \textbf{Pos\%} & \textbf{Safe\%} & \textbf{Bord\%} & \textbf{Out\%} \\
+\midrule
+\texttt{PC4\_Defects} (A) & $(1075, 37)$ & 13.21 & 12.7 & 48.6 & 14.1 \\
+\texttt{Credit\_Default} (B) & $(23972, 23)$ & 22.13 & 18.8 & 35.9 & 21.2 \\
+\texttt{Churn\_Mixed} (C) & $(4000, 20)$ & 14.15 & 9.4 & 30.9 & 31.3 \\
+\texttt{Mammography} (D) & $(6279, 6)$ & 3.23 & 45.3 & 30.0 & 15.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cross-Algorithm and Cross-Model Results}
+Fig.~\ref{fig:delta} shows the 5-fold CV $\Delta$\texttt{PR-AUC} relative to the unresampled baseline, and Table~\ref{tab:cv_summary} lists the best-performing technique on each dataset. Across our experiments, partial oversampling consistently beat $1:1$ synthesis. On \texttt{PC4\_Defects}, \texttt{SMOTE} with ratio $0.5$ lifted \texttt{DT} \texttt{PR-AUC} from $0.402$ to $0.491$ (and \texttt{F1} from $0.358$ to $0.572$), whereas $1:1$ \texttt{SMOTE} dropped \texttt{DT} \texttt{PR-AUC} to $0.383$. On \texttt{Mammography}, \texttt{SMOTE} at ratio $0.1$ improved \texttt{DT} ($0.561 \to 0.632$) and \texttt{k-NN} ($0.684 \to 0.691$), while \texttt{BSMOTE} at ratio $0.1$ reached $0.705$ on \texttt{LogReg}; by contrast, $1:1$ \texttt{SMOTE} pulled \texttt{LogReg} \texttt{F1} down from $0.594$ to $0.336$.
+
+Under heavy overlap, cleaning and class weighting worked better than oversampling. On \texttt{Credit\_Default}, no oversampler beat balanced class weights (\texttt{DT} \texttt{PR-AUC} $0.520$) or the baseline ($0.516$) in ranking, while \texttt{ENN} reached the highest \texttt{F1} across \texttt{DT} ($0.533$), \texttt{k-NN} ($0.493$), and \texttt{LogReg} ($0.510$). On mixed data (\texttt{Churn\_Mixed}), the three models reacted differently: \texttt{BSMOTE-1} led \texttt{DT} \texttt{PR-AUC} ($0.718$ vs.\ $0.691$ baseline), \texttt{ENN} led \texttt{k-NN} ($0.442$ vs.\ $0.418$), and \texttt{SMOTENC} followed by one-hot encoding ($0.689$ \texttt{DT} \texttt{PR-AUC}, $0.732$ \texttt{F1}) edged out $1:1$ \texttt{SMOTE} after one-hot encoding ($0.674$ \texttt{PR-AUC}) on \texttt{DT} without creating fractional indicator values.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig2_delta_prauc}
+    \caption{5-fold CV $\Delta$\texttt{PR-AUC} relative to unresampled \texttt{Baseline} across datasets and model families.}
+    \label{fig:delta}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Best 5-Fold CV \texttt{PR-AUC} and \texttt{F1} ($t=0.50$) per Dataset}
+\label{tab:cv_summary}
+\scriptsize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Dataset} & \textbf{Best CV \texttt{PR-AUC}} & \textbf{Best CV \texttt{F1} ($t=0.50$)} \\
+\midrule
+\texttt{PC4\_Defects} & \texttt{ROS} (\texttt{LogReg}=0.667) & \texttt{SMOTE\_0.5} (\texttt{DT}=0.572) \\
+\texttt{Credit\_Default} & \texttt{ClassWeight} (\texttt{DT}=0.520) & \texttt{ENN} (\texttt{DT}=0.533) \\
+\texttt{Churn\_Mixed} & \texttt{BSMOTE-1} (\texttt{DT}=0.718) & \texttt{SMOTETomek} (\texttt{DT}=0.734) \\
+\texttt{Mammography} & \texttt{BSMOTE\_0.1} (\texttt{LogReg}=0.705) & \texttt{ENN} (\texttt{k-NN}=0.708) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Synthetic Data Quality Audit and Threshold Calibration}
+We also audited the generated points on the training set using majority 1-NN leakage (the share of synthetic points whose closest real neighbor is class~$0$) and Kolmogorov--Smirnov (KS) feature drift (Fig.~\ref{fig:audit}). On \texttt{Mammography}, \texttt{ADASYN} produced $18.12\%$ majority 1-NN leakage compared to $7.67\%$ for \texttt{SMOTE} at ratio $0.1$, which matches its drop in \texttt{PR-AUC} ($0.577$ on \texttt{LogReg}, $0.426$ on \texttt{DT}). On \texttt{Credit\_Default}, every $1:1$ oversampler shifted $79\%$--$93\%$ of features ($p<0.05$) with $7.69\%$--$9.77\%$ leakage (except \texttt{BSMOTE-2} at $1.17\%$). On \texttt{Churn\_Mixed}, \texttt{SMOTENC} kept drift much lower (average KS statistic $0.05$, with $18.18\%$ of features shifted vs.\ $42.42\%$ for \texttt{SMOTE} after one-hot encoding).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig3_synthetic_audit}
+    \caption{Synthetic quality audit on the training set: majority 1-NN leakage (\%) and KS feature drift across samplers.}
+    \label{fig:audit}
+\end{figure}
+
+Finally, Fig.~\ref{fig:thresh} compares default $t=0.50$ against out-of-fold (OOF) tuned thresholds for maximum \texttt{F1} and asymmetric cost ($\text{FP} + 5\cdot\text{FN}$) on the untouched holdout test set. On \texttt{PC4\_Defects} (\texttt{DT}), \texttt{SMOTE} at ratio $0.5$ achieved the best holdout \texttt{PR-AUC} ($0.528$), \texttt{F1} ($0.660$), Balanced Accuracy ($0.913$), and lowest cost ($39$). On \texttt{Credit\_Default} (\texttt{DT}), the unresampled baseline with a cost-calibrated threshold ($t=0.170$) lowered cost from $4474$ to $3668$, nearly matching balanced class weights ($3561$ at $t=0.410$) without generating synthetic points. On \texttt{Mammography} (\texttt{LogReg}), $1:1$ \texttt{SMOTE} at $t=0.50$ dropped precision to $0.202$ (\texttt{F1}=$0.320$, cost=$214$); tuning the threshold out-of-fold ($t=0.913$) restored \texttt{F1} to $0.478$, while \texttt{BSMOTE} at ratio $0.1$ performed best overall (\texttt{PR-AUC}=$0.483$, \texttt{F1}=$0.566$, cost=$130$).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig4_threshold_prior_shift}
+    \caption{Holdout test evaluation comparing default $t=0.50$ against OOF-calibrated \texttt{F1} and cost-sensitive thresholds.}
+    \label{fig:thresh}
+\end{figure}
+
+\subsection{Check with Tree Ensembles and Combined Pipelines}
+To verify whether these findings still hold with stronger models, we ran a follow-up sweep using \texttt{HistGradientBoosting} and balanced tree ensembles together with multi-step resampling and OOF threshold tuning. The same dataset rules came out on top: \texttt{TomekLinks} before and after mild \texttt{BSMOTE} (ratio $0.27$) worked best on \texttt{PC4\_Defects} (CV \texttt{PR-AUC} $0.690$, holdout \texttt{F1} $0.646$, Balanced Accuracy $0.889$), while balanced class weights with no oversampling won on \texttt{Credit\_Default} (CV \texttt{PR-AUC} $0.556$, holdout \texttt{F1} $0.527$). Mild \texttt{BSMOTE} (ratio $0.28$) reached $0.855$ CV \texttt{PR-AUC} on \texttt{Churn\_Mixed} (holdout \texttt{F1} $0.836$, Balanced Accuracy $0.902$), and mild \texttt{SMOTE} (ratio $0.30$) reached $0.817$ CV \texttt{PR-AUC} on \texttt{Mammography} (CV \texttt{F1} $0.771$).
+
+\section{Conclusions}
+Our results show that handling class imbalance well depends on matching the method to the minority neighborhood structure, the model, and the decision threshold. Checking the 5-NN Safe, Borderline, and Outlier ratios on the training set is a useful first step: mild \texttt{SMOTE} or \texttt{BSMOTE} (ratios $0.1$--$0.5$) works well when Safe and Borderline points dominate, whereas \texttt{ENN} or balanced class weights are safer when outliers and overlap exceed roughly $20\%$.
+
+We also saw that $1:1$ \texttt{ADASYN} should be avoided on noisy or heavily imbalanced data because its high majority 1-NN leakage ($18.12\%$ on \texttt{Mammography}) hurts both \texttt{k-NN} and \texttt{LogReg} ranking, and that \texttt{SMOTENC} causes less feature drift than one-hot encoding followed by \texttt{SMOTE} on mixed tabular datasets. Finally, ranking and thresholding are best treated separately: choosing the model with the best \texttt{PR-AUC} using mild or no resampling, and then tuning the cutoff out-of-fold for \texttt{F1} or asymmetric cost, avoids the precision collapse caused by keeping $t=0.50$ after $1:1$ resampling.
+
+The main limitations are focusing on binary tabular tasks and using fixed hyperparameters in the core comparison. Future work could extend the same audit to multi-class imbalance and neural tabular models.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

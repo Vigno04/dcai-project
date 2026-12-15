@@ -1,0 +1,27 @@
+# Python / venv / Jupyter
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local raw data caches (download inside Colab/notebook)
+data/
+*.csv
+*.parquet
+*.zip
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc
+paper/*.dvi
+paper/*.ps
+
+# course slides
+theory/
